@@ -41,6 +41,9 @@ h2,h3{font:650 32px/1.14 var(--display);letter-spacing:-1.05px;text-wrap:balance
 .primary .i{stroke-width:2.4}
 .actions{gap:18px;margin-top:22px}
 .swoop{width:75px;color:#bb5373;transform:translateY(-5px)}
+#connection{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 18px;margin-top:16px;font-size:14px}
+#connection button{color:#ad244e;padding:8px 4px;text-decoration:underline;text-underline-offset:4px}
+#connection div{display:flex;gap:15px}
 .boardHead{margin:31px 0 18px;gap:6px}
 .boardHead h2{display:flex;align-items:center;gap:10px}
 .rays{width:24px;align-self:flex-start}
@@ -217,6 +220,10 @@ input{width:100%;margin-top:15px;padding:10px;border-radius:10px;border:1px soli
   </g>
  </svg>
 </section>
+<div id="connection" hidden>
+ <strong id="roomInfo"></strong>
+ <div><button id="reconnect">Reconnect</button><button id="trouble">Get help</button></div>
+</div>
 <div class="boardHead">
  <h2><span id="turn" aria-live="polite">Pick a card</span><svg class="rays" viewBox="0 0 25 23" aria-hidden="true" stroke="#f05b7c" stroke-width="3.4" stroke-linecap="round"><path d="m3 10 3-8m4 12 9-8m-5 14 8-1"/></svg></h2>
  <div class="count"><svg class="i" viewBox="0 0 24 24"><path d="m6 5-3 .7q-2 .4-1.5 2.4l3 12q.5 2 2.5 1.4l5-1.1"/><g transform="rotate(10 15 11)"><rect x="8" y="2" width="13" height="17" rx="2.5"/><use href="#heart" transform="translate(14.5 10.5) scale(.35)" fill="currentColor" stroke="none"/></g></svg><span id="count">50 left</span></div>
@@ -320,6 +327,9 @@ const $ = id => document.getElementById(id);
 const modal = $('modal');
 let room = /^#room=([a-f0-9]{32})$/.exec(location.hash)?.[1] || '';
 let host = !!room && history.state?.creator === room;
+if (room && !host) {
+  try { host = sessionStorage.getItem('creator:'+room)==='yes'; } catch {}
+}
 let local = false, ready = false, pending = false;
 let state = {rev:0, picks:[]};
 let message = host ? 'Restoring your room…' : 'Connecting to your partner…';
@@ -402,13 +412,14 @@ function createRoom() {
   room = randomId();
   host = true;
   history.replaceState({creator:room},'', '#room='+room);
+  try { sessionStorage.setItem('creator:'+room,'yes'); } catch {}
   message = 'Opening your room…';
   render();
   start();
 }
 $('action').onclick = () => {
   if (!room && !local) createRoom();
-  else if (state.picks.length === deck.length) $('reset').click();
+  else if (state.picks.length === deck.length && (local || ready)) $('reset').click();
   else if (host) copyLink();
   else leave();
 };
@@ -425,10 +436,15 @@ $('reset').onclick = () => {
 function myTurn() {
   return (state.picks.length%2 === 0) === host;
 }
+// The creator can reveal the first card while the guest is joining.
+function firstPick() {
+  return host && !hadPartner && !state.picks.length && !state.rev;
+}
 function choose(n) {
   if (state.picks.includes(n)) return;
-  if (room && !ready) {
-    if (hadPartner || state.picks.length) return toast('Reconnecting. Keep both game tabs open.');
+  if (room && !ready && !firstPick()) {
+    $('connection').scrollIntoView({block:'center'});
+    if (hadPartner || state.picks.length) return toast('Tap Reconnect to rejoin this room.');
     return toast(host ? 'Waiting for your partner. Send them the invite link.' : 'Waiting for the creator. Ask them to keep the room open.');
   }
   if (pending) return toast('Sending your pick…');
@@ -449,30 +465,33 @@ function render() {
   const home = !local && !room, waiting = room && !ready;
   const card = deck[last-1];
   $('hero').classList.toggle('play',!!card);
-  $('invite').hidden = !host || (!size && !ready);
+  $('invite').hidden = !host || !ready;
   $('label').hidden = !card;
   $('label').textContent = card ? 'Card '+last+'  ·  '+card.category : '';
   $('headline').textContent = card ? card.text : home ? 'Better together' : ready ?
     'You’re both here!' : local ? 'Just the two of you' : host ? 'Invite your partner' : 'Joining your room';
-  $('sub').hidden = !!card && !done;
+  $('sub').hidden = !!card && !done && !waiting;
   $('sub').textContent = done ? 'You’ve answered all 50 questions!' :
+    card && waiting ? 'Your partner will see this card when you connect.' :
     home ? 'Create a room and invite your favorite person.' :
     waiting ? host ? 'Send the link and keep this tab open.' : 'Keep this page open while we connect.' :
     local ? 'Take turns picking a number below.' :
     mine ? 'Pick a number to reveal your first question.' : 'Your partner gets the first pick.';
-  $('actions').hidden = !(home || (waiting && !size) || (done && !waiting));
-  $('icon').setAttribute('href', home?'#plus': done?'#resetIcon':host?'#linkIcon':'#x');
-  $('actionText').textContent = home?'Create room':done?'Play again':host?'Copy invite link':'Leave room';
+  $('actions').hidden = !(home || (waiting && (!size || host)) || (done && !waiting));
+  $('icon').setAttribute('href', home?'#plus': done&&!waiting?'#resetIcon':host?'#linkIcon':'#x');
+  $('actionText').textContent = home?'Create room':done&&!waiting?'Play again':host?'Copy invite link':'Leave room';
   $('status').hidden = home || local;
   $('status').classList.toggle('live',ready);
   $('status').textContent = ready ? 'Both connected' : message;
+  $('connection').hidden = !waiting;
+  $('roomInfo').textContent = 'Room '+room.slice(-6).toUpperCase()+' · '+(host?'Creator':'Guest');
   $('turn').textContent = done ? 'All done!' : home ? 'Pick a card' : local ?
-    'Player '+(size%2+1)+'’s turn' : waiting ? 'Waiting to play' : pending ? 'Sending…' : mine ? 'Your turn' : 'Partner’s turn';
+    'Player '+(size%2+1)+'’s turn' : waiting ? (firstPick() ? 'Pick first' : 'Waiting to play') : pending ? 'Sending…' : mine ? 'Your turn' : 'Partner’s turn';
   $('count').textContent = (deck.length-size)+' left';
   cards.forEach((el,i) => {
     const used = state.picks.includes(i+1);
     el.disabled = used;
-    const locked = !used && room && (pending || !ready || !mine);
+    const locked = !used && room && !firstPick() && (pending || !ready || !mine);
     el.classList.toggle('waiting',!!locked);
     el.setAttribute('aria-label','Card '+(i+1)+(used ? ', already played' : locked ? ', '+$('turn').textContent : ''));
     el.classList.toggle('used',used);
@@ -498,7 +517,7 @@ function showState(next) {
 // Only the creator commits moves. A revision rejects stale picks and resets.
 let moveTimer;
 function request(type,n) {
-  if (pending || !(local || ready)) return;
+  if (pending || !(local || ready || (type==='pick' && firstPick()))) return;
   const move = {type,n,rev:state.rev};
   if (local || host) commit(move,0);
   else {
@@ -520,7 +539,7 @@ function commit(move,player) {
       showState({rev:rev+1,picks:[...picks,move.n]});
     }
   } finally {
-    if (!local) snapshot();
+    if (!local && ready) snapshot();
   }
 }
 
@@ -549,6 +568,7 @@ function drop(reason) {
   if (!host || !peer?.open) schedule();
 }
 function bind(c) {
+  const owner=peer;
   // A room has one guest slot. Never send its state to a third connection.
   const timeout = setTimeout(() => {
     if (c === channel) drop();
@@ -557,7 +577,7 @@ function bind(c) {
   if (!host) channel = c;
   c.on('open', () => {
     clearTimeout(timeout);
-    if (suspended || (!host && c !== channel)) return c.close();
+    if (peer!==owner || suspended || (!host && c !== channel)) return c.close();
     if (host && channel && channel !== c && channel.open) {
       c.send({type:'full'});
       setTimeout(() => c.close(),1000);
@@ -597,6 +617,7 @@ function bind(c) {
   c.on('error',closed);
 }
 function shutdown() {
+  clearTimeout(moveTimer);
   clearTimeout(retry);
   clearTimeout(watchdog);
   const old = peer;
@@ -620,7 +641,10 @@ function start() {
     render();
     return;
   }
-  const p = peer = new Peer(host ? id : 'guest-'+randomId(),{secure:true,debug:0});
+  const defaults=window.peerjs.util.defaultConfig.iceServers;
+  const config={iceServers:[...defaults,
+    {...defaults[1],urls:defaults[1].urls.map(url=>url+'?transport=tcp')}]};
+  const p = peer = new Peer(host ? id : 'guest-'+randomId(),{secure:true,debug:0,config});
   const failed = reason => {
     if (peer !== p || channel?.open) return;
     shutdown();
@@ -669,9 +693,26 @@ window.addEventListener('online', () => {
   if (channel?.open) checkConnection();
   else if (!channel && !peer?.open) start();
 });
+let hiddenAt=Date.now();
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) checkConnection();
+  if (document.hidden) hiddenAt=Date.now();
+  if (document.hidden || !room || suspended) return;
+  if (ready) checkConnection();
+  else if (host && peer?.open && !channel && Date.now()-hiddenAt>15000) restart();
+  else if (!host && !channel) start();
 });
+function restart() {
+  shutdown();
+  ready=pending=false;
+  message='Reconnecting…';
+  $('toast').hidden=true;
+  render();
+  start();
+}
+$('reconnect').onclick = restart;
+$('trouble').onclick = () => dialog('Getting connected',
+  '<p>Compare the room codes on both screens. One should say Creator and the other Guest. If they differ, reopen the creator’s invite in Chrome or Safari.</p><p style="margin-top:12px">Keep both tabs open. Try switching between Wi-Fi and mobile data, then tap Reconnect.</p>',
+  'Reconnect', restart, 'Cancel');
 window.addEventListener('hashchange', () => location.reload());
 render();
 if (room) start();
