@@ -43,7 +43,13 @@ h2,h3{font:650 32px/1.14 var(--display);letter-spacing:-1.05px;text-wrap:balance
 .swoop{width:75px;color:#bb5373;transform:translateY(-5px)}
 #connection{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 18px;margin-top:16px;font-size:14px}
 #connection button{color:#ad244e;padding:8px 4px;text-decoration:underline;text-underline-offset:4px}
-#connection div{display:flex;gap:15px}
+#connection div{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+#connection #switch{background:#ffe2e9;border:1px solid #ecafc1;border-radius:22px;padding:9px 14px;text-decoration:none}
+#connectionNote{font-size:14px;color:#78374a;padding:10px 0 0}
+#details .notice{font-size:14px;margin-top:12px}
+#details label{display:flex;align-items:flex-start;gap:9px;text-align:left;font-size:14px;margin-top:16px;font-weight:800}
+#details input[type=checkbox]{width:20px;height:20px;flex:none;accent-color:#df3566;margin:0}
+#confirm:disabled{opacity:.52}
 .boardHead{margin:31px 0 18px;gap:6px}
 .boardHead h2{display:flex;align-items:center;gap:10px}
 .rays{width:24px;align-self:flex-start}
@@ -222,8 +228,9 @@ input{width:100%;margin-top:15px;padding:10px;border-radius:10px;border:1px soli
 </section>
 <div id="connection" hidden>
  <strong id="roomInfo"></strong>
- <div><button id="reconnect">Reconnect</button><button id="trouble">Get help</button></div>
+ <div><button id="switch">Try backup</button><button id="reconnect">Reconnect</button><button id="trouble">Get help</button></div>
 </div>
+<p id="connectionNote" hidden></p>
 <div class="boardHead">
  <h2><span id="turn" aria-live="polite">Pick a card</span><svg class="rays" viewBox="0 0 25 23" aria-hidden="true" stroke="#f05b7c" stroke-width="3.4" stroke-linecap="round"><path d="m3 10 3-8m4 12 9-8m-5 14 8-1"/></svg></h2>
  <div class="count"><svg class="i" viewBox="0 0 24 24"><path d="m6 5-3 .7q-2 .4-1.5 2.4l3 12q.5 2 2.5 1.4l5-1.1"/><g transform="rotate(10 15 11)"><rect x="8" y="2" width="13" height="17" rx="2.5"/><use href="#heart" transform="translate(14.5 10.5) scale(.35)" fill="currentColor" stroke="none"/></g></svg><span id="count">50 left</span></div>
@@ -336,9 +343,9 @@ let message = host ? 'Restoring your room…' : 'Connecting to your partner…';
 const valid = s => s && Number.isSafeInteger(s.rev) && Array.isArray(s.picks) &&
   s.picks.length <= deck.length && new Set(s.picks).size === s.picks.length &&
   s.picks.every(n => Number.isInteger(n) && n >= 1 && n <= deck.length);
-if (host) {
+if (room) {
   try {
-    const saved = JSON.parse(sessionStorage.getItem(room));
+    const saved = JSON.parse(sessionStorage.getItem(host?room:'joined:'+room));
     if (valid(saved)) state = saved;
   } catch {}
 }
@@ -364,6 +371,7 @@ function dialog(title, content, ok, accept, other='', alternate) {
   modal.classList.remove('reveal');
   $('modalTitle').textContent = title;
   $('details').innerHTML = content;
+  $('confirm').disabled=false;
   $('confirm').textContent = ok;
   $('confirm').onclick = () => { modal.close(); accept?.(); };
   $('secondary').hidden = !other;
@@ -486,7 +494,11 @@ function render() {
   $('status').classList.toggle('live',ready && !offline && !checking);
   $('status').textContent = offline ? 'This device is offline. Retrying automatically…' :
     checking ? 'Checking connection…' : ready ? 'Both connected' : message;
-  $('connection').hidden = !room || (ready && !checking && !offline);
+  $('connection').hidden = !room || (ready && !checking && !offline && !backup);
+  $('switch').textContent=backup?'Back to PeerJS':'Try backup';
+  $('connectionNote').hidden=!room || ready || offline;
+  $('connectionNote').textContent=backup?'Both players need to choose backup in this same room.':'Still waiting? Compare your room codes, then both tap Try backup.';
+  if (backup && ready && !offline) $('status').textContent='Both connected · Backup';
   $('roomInfo').textContent = 'Room '+room.slice(-6).toUpperCase()+' · '+(host?'Creator':'Guest');
   $('turn').textContent = done ? 'All done!' : home ? 'Pick a card' : local ?
     'Player '+(size%2+1)+'’s turn' : waiting ? (firstPick() ? 'Pick first' : 'Waiting to play') : pending ? 'Sending…' : mine ? 'Your turn' : 'Partner’s turn';
@@ -501,15 +513,17 @@ function render() {
     el.classList.toggle('current',last === i+1);
   });
 }
+let reopenQuestion=!!room && !host && !!state.picks.length;
 function showState(next) {
   const changed = state.rev !== next.rev || state.picks.join() !== next.picks.join();
   state = next;
-  if (host) {
-    try { sessionStorage.setItem(room,JSON.stringify(state)); } catch {}
+  if (room) {
+    try { sessionStorage.setItem(host?room:'joined:'+room,JSON.stringify(state)); } catch {}
   }
   pending = !!outstanding;
   render();
-  if (changed) {
+  if (changed || reopenQuestion) {
+    reopenQuestion=false;
     $('toast').hidden = true;
     if (modal.open) modal.close();
     window.scrollTo(0,0);
@@ -559,8 +573,17 @@ function commit(move,player) {
 }
 
 // A signaling outage must not interrupt an established WebRTC data channel.
-let peer=null, channel=null, suspended=false, hadPartner=false;
-let retry, watchdog, signalRetry, failures=0, signalAttempts=0;
+let peer=null, channel=null, suspended=false, hadPartner=!!room && !!state.rev;
+let retry, watchdog, signalRetry, renewTimer, failures=0, signalAttempts=0;
+// A resumed phone can show an open socket long after its connection has failed.
+// Renew registration only when this room has actually lost its other player.
+function renewIfStuck() {
+  if (backup || renewTimer || !room || suspended || ready) return;
+  renewTimer=setTimeout(()=>{
+    renewTimer=null;
+    if (!ready && !suspended && !document.hidden && navigator.onLine && !channel?.open) restart();
+  }, host ? 18500 : 24500);
+}
 let lastSeen=0, lastCheck=0, graceUntil=0, checking=false;
 let guestTicket=randomId();
 if (room && !host) {
@@ -576,6 +599,7 @@ if (room && !host) {
 }
 function snapshot() { send({type:'state',state}); }
 function send(data) {
+  if (backup) return relaySend(data);
   try {
     if (channel?.open) { channel.send(data); return; }
   } catch {}
@@ -594,6 +618,7 @@ function drop(reason) {
   old?.close();
   message=reason || (hadPartner ? 'Reconnecting · Your game is saved' : 'Connecting both players…');
   render();
+  if (hadPartner || !host) renewIfStuck();
   if (!host || !peer?.open) schedule();
 }
 function alive() {
@@ -606,6 +631,11 @@ function alive() {
 }
 function bind(c) {
   const owner=peer;
+  if (host && !ready) {
+    message='Room found · Connecting devices…';
+    render();
+    renewIfStuck();
+  }
   if (!host) channel=c;
   const timer=setTimeout(()=>{
     if (channel===c && !c.open) drop('Still connecting. Retrying…');
@@ -627,6 +657,8 @@ function bind(c) {
     channel=c;
     if (old && old!==c) old.close();
     clearTimeout(retry);
+    clearTimeout(renewTimer);
+    renewTimer=null;
     lastCheck=graceUntil=0;
     alive();
     if (host) {
@@ -667,6 +699,9 @@ function bind(c) {
   c.on('error',closed);
 }
 function shutdown() {
+  closeRelay();
+  clearTimeout(renewTimer);
+  renewTimer=null;
   clearTimeout(retry);
   clearTimeout(watchdog);
   clearTimeout(signalRetry);
@@ -685,6 +720,7 @@ function restoreSignaling(p) {
 function start() {
   if (!room || suspended || channel) return;
   if (!navigator.onLine) return render();
+  if (backup) return openRelay();
   const id='just-us-'+room;
   if (peer?.open) {
     if (!host) {
@@ -697,7 +733,11 @@ function start() {
     }
     return;
   }
-  if (peer && !peer.disconnected && !peer.destroyed) return;
+  if (peer && !peer.disconnected && !peer.destroyed) {
+    // Signaling recovery can itself hang after a network switch.
+    renewIfStuck();
+    return;
+  }
   shutdown();
   if (!window.Peer || !window.RTCPeerConnection) {
     message='Try a browser that supports WebRTC.';
@@ -747,6 +787,7 @@ function probe() {
   render();
 }
 function checkConnection(wake=false) {
+  if (backup) return;
   if (!room || suspended || !navigator.onLine) return;
   if (!channel?.open) {
     if (wake && !channel) start();
@@ -780,20 +821,30 @@ window.addEventListener('pageshow',event=>{
 });
 function wake() {
   if (!room || suspended || document.hidden) return;
+  if (backup) {
+    if (relay?.connected) relay.beatNow();
+    else start();
+    render();
+    return;
+  }
+  if (!ready && (hadPartner || !host)) renewIfStuck();
   if (peer?.disconnected && channel?.open) restoreSignaling(peer);
   if (channel?.open && Date.now()-lastSeen>6000) probe();
   render();
   checkConnection(true);
 }
 window.addEventListener('offline',()=>{ if (room) render(); });
-window.addEventListener('online',wake);
+window.addEventListener('online',()=>{
+  if (room && !ready && !suspended && !channel?.open) restart();
+  else wake();
+});
 document.addEventListener('visibilitychange',wake);
 function restart() {
   if (ready && channel?.open && !checking) return checkConnection(true);
   shutdown();
   ready=checking=false;
   failures=0;
-  message='Reconnecting…';
+  message=backup?'Connecting to backup…':'Reconnecting…';
   $('toast').hidden=true;
   render();
   start();
@@ -802,6 +853,190 @@ $('reconnect').onclick=restart;
 $('trouble').onclick=()=>dialog('Getting connected',
   '<p>Both screens should show the same room code, one Creator and one Guest. Keep both game tabs open. The game retries automatically.</p><p style="margin-top:12px">If you’re still waiting, switch one phone from Wi-Fi to mobile data or vice versa. Then tap Reconnect.</p>',
   'Reconnect',restart,'Cancel');
+// Optional encrypted backup for networks where a direct WebRTC route fails.
+// Two temporary MQTT subscriptions, no retained messages. Only card numbers,
+// revisions and game control messages cross the relay. The room stays in the URL fragment.
+let relay = null;
+// Each player must opt in on this device. Consent is never read from a link
+// or local storage. Refreshing or leaving the room returns to direct mode.
+let backup=false;
+let consentRoom='';
+function approved() { return backup && room && consentRoom===room; }
+const encode = s => new TextEncoder().encode(s);
+const decode = a => new TextDecoder().decode(a);
+const short = n => [n >> 8,n & 255];
+const field = s => [...short(encode(s).length),...encode(s)];
+function frame(type,bytes) {
+  const length = [];
+  let n=bytes.length;
+  do {
+    const low=n%128;
+    n=Math.floor(n/128);
+    length.push(low+(n ? 128 : 0));
+  } while (n);
+  return Uint8Array.of(type,...length,...bytes);
+}
+function closeRelay() {
+  const r = relay;
+  relay = null;
+  if (!r) return;
+  clearTimeout(r.timer);
+  clearInterval(r.beat);
+  if (r.socket.readyState === 1) r.socket.send(frame(224,[]));
+  r.socket.close();
+}
+function retryRelay() {
+  closeRelay();
+  ready = checking = false;
+  message = 'Backup disconnected. Retrying…';
+  render();
+  schedule(3500);
+}
+async function openRelay() {
+  if (relay || !approved()) return;
+  if (!window.crypto?.subtle) {
+    message='Backup needs HTTPS. Try Chrome or Safari.';
+    render();
+    return;
+  }
+  const socket = new WebSocket('wss://broker.emqx.io:8084/mqtt','mqtt');
+  // Fresh challenges ensure that recorded messages cannot authorize a new session.
+  const id=randomId();
+  const r=relay={socket,id,remote:'',seq:0,last:0,paired:false};
+  socket.binaryType='arraybuffer';
+  const fail = () => { if (relay===r) retryRelay(); };
+  r.timer = setTimeout(fail,15000);
+  socket.onerror = socket.onclose = fail;
+  socket.onopen = () => {
+    if (relay!==r) return;
+    socket.send(frame(16,[...field('MQTT'),4,2,0,40,...field('ju'+r.id.slice(0,20))]));
+  };
+  const digest = async prefix => new Uint8Array(await crypto.subtle.digest('SHA-256',encode(prefix+room)));
+  const secrets = Promise.all([digest('topic:'),digest('key:')]).then(async ([topic,bytes])=>{
+    r.key = await crypto.subtle.importKey('raw',bytes,'AES-GCM',false,['encrypt','decrypt']);
+    const prefix = 'justus/consent1/'+Array.from(topic,b=>b.toString(16).padStart(2,'0')).join('')+'/';
+    r.read = prefix+(host?'host':'guest');
+    r.write = prefix+(host?'guest':'host');
+  });
+  let chain = Promise.resolve();
+  socket.onmessage = e => {
+    chain = chain.then(async () => {
+      await secrets;
+      if (relay!==r) return;
+      const data = new Uint8Array(e.data);
+      for (let i=0;i<data.length;) {
+        const type=data[i++];
+        let size=0, multiplier=1, b;
+        do {
+          if (i>=data.length || multiplier>2097152) return fail();
+          b=data[i++]; size+=(b&127)*multiplier; multiplier*=128;
+        } while (b&128);
+        const body=data.subarray(i,i+size);
+        i+=size;
+        if (type===32) {
+          if (body[1]!==0) return fail();
+          socket.send(frame(130,[0,1,...field(r.read),0]));
+        } else if (type===144) {
+          if (body[2]!==0) return fail();
+          clearTimeout(r.timer);
+          r.connected=true;
+          message='Waiting for your partner on backup…';
+          render();
+          lastSeen=Date.now();
+          r.beatNow=()=>{
+            if (relay!==r || !approved()) return;
+            if (Date.now()-lastSeen>18000 && r.remote) {
+              r.remote=''; r.paired=false; r.last=0;
+              ready=false;
+              message='Waiting for backup on both phones…';
+              render();
+            }
+            if (!r.paired) {
+              relaySend({type:'offer'});
+            } else if (!host) {
+              if (outstanding) resend();
+              else relaySend({type:'sync',rev:state.rev});
+            } else relaySend({type:'pulse',rev:state.rev});
+          };
+          r.beatNow();
+          r.beat=setInterval(r.beatNow,3500);
+        } else if (type===48 && size<2400 && r.connected) {
+          const end=2+body[0]*256+body[1];
+          if (decode(body.subarray(2,end))!==r.read) continue;
+          let packet;
+          try {
+            const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv:body.slice(end,end+12)},r.key,body.slice(end+12));
+            packet=JSON.parse(decode(clear));
+          } catch {continue}
+          if (relay!==r || !packet?.from || !packet.data || packet.from===r.id) continue;
+          const {from,to,seq,data:msg}=packet;
+          if (!approved() || !Number.isSafeInteger(seq) || !/^[a-f0-9]{32}$/.test(from)) continue;
+          if (msg.type==='offer') {
+            if (r.paired && r.remote!==from) continue;
+            relaySend({type:'accept'},from);
+            continue;
+          }
+          if (to!==r.id || (r.remote && r.remote!==from) || seq<=r.last) continue;
+          if (msg.type==='accept' || msg.type==='confirm') {
+            // An authenticated response to our random challenge is required
+            // before transmitting any board data or queued move.
+            r.remote=from; r.last=seq; r.paired=true;
+            lastSeen=Date.now();
+            if (msg.type==='accept') relaySend({type:'confirm'});
+            if (host) {
+              ready=hadPartner=true;
+              snapshot();
+              render();
+            } else relaySend({type:'sync',rev:-1});
+            continue;
+          }
+          if (!r.paired) continue;
+          lastSeen=Date.now();
+          r.last=seq;
+          if (host) {
+            if (msg.type==='sync' && msg.rev!==state.rev) snapshot();
+            else if (msg.type==='pick' || msg.type==='reset') commit(msg,1);
+          } else if (msg.type==='state' && valid(msg.state)) {
+            if (!ready || msg.state.rev!==state.rev || pending) receiveState(msg.state);
+          } else if (msg.type==='pulse' && (!ready || msg.rev!==state.rev)) {
+            relaySend({type:'sync',rev:ready?state.rev:-1});
+          }
+        }
+      }
+    }).catch(fail);
+  };
+}
+function relaySend(data,target) {
+  const r=relay;
+  if (!approved() || !r?.connected) return;
+  const handshake=['offer','accept','confirm'].includes(data.type);
+  if (!handshake && !r.paired) return;
+  const to=target || r.remote;
+  const raw=encode(JSON.stringify({from:r.id,to,seq:++r.seq,data}));
+  r.queue=(r.queue || Promise.resolve()).then(async () => {
+    const iv=crypto.getRandomValues(new Uint8Array(12));
+    const body=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv},r.key,raw));
+    if (relay===r && approved() && (handshake || r.paired && r.remote===to)) r.socket.send(frame(48,[...field(r.write),...iv,...body]));
+  }).catch(()=>{if (relay===r) retryRelay();});
+}
+
+function selectMode(on) {
+  shutdown();
+  backup=on;
+  consentRoom=on?room:'';
+  ready=checking=false;
+  restart();
+}
+$('switch').onclick=()=>{
+  if (backup) return selectMode(false);
+  dialog('Use backup?', '<p>Choose this on both phones in the same room. You can switch back to PeerJS at any time.</p>'+
+    '<p class="notice">The public EMQX server (broker.emqx.io) sees your IP address and connection times. Your browser encrypts card numbers, game progress and connection messages before sending them. No answers are sent.</p>'+
+    '<label><input type="checkbox" id="agree">I agree to use EMQX for this room on this device.</label>',
+    'Use backup',()=>{ if ($('agree')?.checked) selectMode(true); },'Cancel');
+  $('confirm').disabled=true;
+  $('agree').onchange=()=>{ $('confirm').disabled=!$('agree').checked; };
+};
+
 window.addEventListener('hashchange',()=>location.reload());
 render();
 if (room) start();
