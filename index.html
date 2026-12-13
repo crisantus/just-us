@@ -444,10 +444,11 @@ function choose(n) {
   if (state.picks.includes(n)) return;
   if (room && !ready && !firstPick()) {
     $('connection').scrollIntoView({block:'center'});
-    if (hadPartner || state.picks.length) return toast('Tap Reconnect to rejoin this room.');
-    return toast(host ? 'Waiting for your partner. Send them the invite link.' : 'Waiting for the creator. Ask them to keep the room open.');
+    if (!navigator.onLine) return toast('This device is offline. Your room will reconnect automatically.');
+    if (hadPartner || state.picks.length) return toast('Reconnecting automatically. Keep this room open.');
+    return toast('Compare the room codes and keep both tabs open.');
   }
-  if (pending) return toast('Sending your pick…');
+  if (pending) return toast('Still sending your move. No need to tap again.');
   if (room && !myTurn()) return toast('Your partner picks '+(state.picks.length ? 'next' : 'first')+'. Your turn follows.');
 
   if (!room && !local) {
@@ -481,9 +482,11 @@ function render() {
   $('icon').setAttribute('href', home?'#plus': done&&!waiting?'#resetIcon':host?'#linkIcon':'#x');
   $('actionText').textContent = home?'Create room':done&&!waiting?'Play again':host?'Copy invite link':'Leave room';
   $('status').hidden = home || local;
-  $('status').classList.toggle('live',ready);
-  $('status').textContent = ready ? 'Both connected' : message;
-  $('connection').hidden = !waiting;
+  const offline = !navigator.onLine;
+  $('status').classList.toggle('live',ready && !offline && !checking);
+  $('status').textContent = offline ? 'This device is offline. Retrying automatically…' :
+    checking ? 'Checking connection…' : ready ? 'Both connected' : message;
+  $('connection').hidden = !room || (ready && !checking && !offline);
   $('roomInfo').textContent = 'Room '+room.slice(-6).toUpperCase()+' · '+(host?'Creator':'Guest');
   $('turn').textContent = done ? 'All done!' : home ? 'Pick a card' : local ?
     'Player '+(size%2+1)+'’s turn' : waiting ? (firstPick() ? 'Pick first' : 'Waiting to play') : pending ? 'Sending…' : mine ? 'Your turn' : 'Partner’s turn';
@@ -500,12 +503,11 @@ function render() {
 }
 function showState(next) {
   const changed = state.rev !== next.rev || state.picks.join() !== next.picks.join();
-  clearTimeout(moveTimer);
   state = next;
   if (host) {
     try { sessionStorage.setItem(room,JSON.stringify(state)); } catch {}
   }
-  pending = false;
+  pending = !!outstanding;
   render();
   if (changed) {
     $('toast').hidden = true;
@@ -514,27 +516,40 @@ function showState(next) {
     if (state.picks.length) reveal(state.picks[state.picks.length-1]);
   }
 }
-// Only the creator commits moves. A revision rejects stale picks and resets.
-let moveTimer;
+// The creator owns the board. Repeat a guest's unconfirmed move only while
+// the board still has its original revision. Late duplicates cannot play twice.
+let outstanding=null, lastAttempt=0;
 function request(type,n) {
   if (pending || !(local || ready || (type==='pick' && firstPick()))) return;
-  const move = {type,n,rev:state.rev};
-  if (local || host) commit(move,0);
-  else {
-    pending = true;
-    render();
-    moveTimer = setTimeout(() => {
-      if (pending) drop('No reply. Reconnecting…');
-    },9000);
-    send(move);
+  const move={type,n,rev:state.rev};
+  if (local || host) return commit(move,0);
+  outstanding=move;
+  pending=true;
+  try { sessionStorage.setItem('move:'+room,JSON.stringify(move)); } catch {}
+  render();
+  resend();
+}
+function resend() {
+  if (outstanding && ready && !host) {
+    lastAttempt=Date.now();
+    send(outstanding);
   }
 }
+function receiveState(next) {
+  if (outstanding && next.rev!==outstanding.rev) {
+    outstanding=null;
+    try { sessionStorage.removeItem('move:'+room); } catch {}
+  }
+  ready=hadPartner=true;
+  showState(next);
+  if (pending) resend();
+}
 function commit(move,player) {
-  const {picks,rev} = state;
+  const {picks,rev}=state;
   try {
-    if (move.rev !== rev) return;
-    if (move.type === 'reset') showState({rev:rev+1,picks:[]});
-    else if (move.type === 'pick' && (local || picks.length%2 === player) &&
+    if (move.rev!==rev) return;
+    if (move.type==='reset') showState({rev:rev+1,picks:[]});
+    else if (move.type==='pick' && (local || picks.length%2===player) &&
              Number.isInteger(move.n) && move.n>0 && move.n<=deck.length && !picks.includes(move.n)) {
       showState({rev:rev+1,picks:[...picks,move.n]});
     }
@@ -543,179 +558,254 @@ function commit(move,player) {
   }
 }
 
-// PeerJS handles signaling. No questions or game history are sent to a database.
-let peer, channel, retry, watchdog, lastSeen, suspended = false;
-let hadPartner = false;
+// A signaling outage must not interrupt an established WebRTC data channel.
+let peer=null, channel=null, suspended=false, hadPartner=false;
+let retry, watchdog, signalRetry, failures=0, signalAttempts=0;
+let lastSeen=0, lastCheck=0, graceUntil=0, checking=false;
+let guestTicket=randomId();
+if (room && !host) {
+  try {
+    guestTicket=sessionStorage.getItem('ticket:'+room) || guestTicket;
+    sessionStorage.setItem('ticket:'+room,guestTicket);
+    const saved=JSON.parse(sessionStorage.getItem('move:'+room));
+    if (saved && ['pick','reset'].includes(saved.type) && Number.isSafeInteger(saved.rev)) {
+      outstanding=saved;
+      pending=true;
+    }
+  } catch {}
+}
 function snapshot() { send({type:'state',state}); }
 function send(data) {
   try {
-    if (channel?.open) return channel.send(data);
+    if (channel?.open) { channel.send(data); return; }
   } catch {}
   drop();
 }
-function schedule(delay=2600) {
+function schedule(delay) {
   clearTimeout(retry);
-  if (!suspended) retry = setTimeout(start,delay);
+  if (suspended || !navigator.onLine || !room) return;
+  // Retry quickly at first. Back off when the network is unavailable.
+  retry=setTimeout(start,delay ?? Math.min(6500,600*1.55**Math.min(failures++,6))+Math.random()*250);
 }
 function drop(reason) {
-  clearTimeout(moveTimer);
-  const old = channel;
-  channel = null;
-  ready = pending = false;
+  const old=channel;
+  channel=null;
+  ready=checking=false;
   old?.close();
-  message = reason || (host && !hadPartner ? 'Waiting for your partner…' : 'Reconnecting…');
+  message=reason || (hadPartner ? 'Reconnecting · Your game is saved' : 'Connecting both players…');
   render();
   if (!host || !peer?.open) schedule();
 }
+function alive() {
+  lastSeen=Date.now();
+  failures=0;
+  if (checking) {
+    checking=false;
+    render();
+  }
+}
 function bind(c) {
   const owner=peer;
-  // A room has one guest slot. Never send its state to a third connection.
-  const timeout = setTimeout(() => {
-    if (c === channel) drop();
+  if (!host) channel=c;
+  const timer=setTimeout(()=>{
+    if (channel===c && !c.open) drop('Still connecting. Retrying…');
     else if (!c.open) c.close();
-  },18000);
-  if (!host) channel = c;
-  c.on('open', () => {
-    clearTimeout(timeout);
-    if (peer!==owner || suspended || (!host && c !== channel)) return c.close();
-    if (host && channel && channel !== c && channel.open) {
-      c.send({type:'full'});
-      setTimeout(() => c.close(),1000);
-      return;
+  },16000);
+  c.on('open',()=>{
+    clearTimeout(timer);
+    if (owner!==peer || suspended || (!host && c!==channel)) return c.close();
+    const old=channel;
+    if (host && old?.open && old!==c) {
+      // A refreshed guest may arrive before WebRTC reports the old path closed.
+      const ticket=c.metadata?.ticket;
+      if (!ticket || ticket!==old.metadata?.ticket) {
+        c.send({type:'full'});
+        setTimeout(()=>c.close(),800);
+        return;
+      }
     }
-    channel = c;
-    lastSeen = Date.now();
+    channel=c;
+    if (old && old!==c) old.close();
+    clearTimeout(retry);
+    lastCheck=graceUntil=0;
+    alive();
     if (host) {
-      hadPartner = ready = true;
+      hadPartner=ready=true;
       snapshot();
       render();
+    } else {
+      send({type:'ping',rev:state.rev,sync:true});
     }
   });
-  c.on('data',data => {
-    if (c !== channel || !data) return;
-    lastSeen = Date.now();
-    if (data.type === 'ping') {
-      if (host && (data.rev !== state.rev || data.sync)) snapshot();
+  c.on('data',data=>{
+    if (c!==channel || !data) return;
+    alive();
+    if (data.type==='ping') {
+      if (host && (data.rev!==state.rev || data.sync)) snapshot();
       return send({type:'pong'});
     }
-    if (data.type === 'pong') return;
+    if (data.type==='pong') return;
     if (host) {
-      if (data.type === 'pick' || data.type === 'reset') commit(data,1);
-    } else if (data.type === 'state' && valid(data.state)) {
-      hadPartner = ready = true;
-      showState(data.state);
-    } else if (data.type === 'full') {
-      drop('Room full. Retrying…');
+      if (data.type==='pick' || data.type==='reset') commit(data,1);
+    } else if (data.type==='state' && valid(data.state)) {
+      receiveState(data.state);
+    } else if (data.type==='full') {
+      drop('Room already has two players.');
       schedule(6500);
     }
   });
-  const closed = () => {
-    clearTimeout(timeout);
-    if (channel === c) drop();
+  c.on('iceStateChanged',status=>{
+    if (c!==channel || !c.open) return;
+    if (status==='disconnected') probe();
+    else if (status==='connected' || status==='completed') checkConnection(true);
+  });
+  const closed=()=>{
+    clearTimeout(timer);
+    if (c===channel) drop();
   };
   c.on('close',closed);
   c.on('error',closed);
 }
 function shutdown() {
-  clearTimeout(moveTimer);
   clearTimeout(retry);
   clearTimeout(watchdog);
-  const old = peer;
-  peer = channel = null;
+  clearTimeout(signalRetry);
+  const old=peer;
+  peer=channel=null;
   old?.destroy();
+}
+function restoreSignaling(p) {
+  if (peer!==p || suspended || !navigator.onLine || p.open || p.destroyed) return;
+  clearTimeout(signalRetry);
+  signalRetry=setTimeout(()=>{
+    if (peer!==p || p.open || !p.disconnected || suspended) return;
+    try { p.reconnect(); } catch { restoreSignaling(p); }
+  },Math.min(10000,1200*2**Math.min(signalAttempts++,4)));
 }
 function start() {
   if (!room || suspended || channel) return;
-  const id = 'just-us-'+room;
+  if (!navigator.onLine) return render();
+  const id='just-us-'+room;
   if (peer?.open) {
     if (!host) {
-      const connection = peer.connect(id,{reliable:true,serialization:'json'});
-      if (connection) bind(connection);
-      else schedule();
+      try {
+        const c=peer.connect(id,{reliable:true,serialization:'json',metadata:{ticket:guestTicket}});
+        if (c) return bind(c);
+      } catch {}
+      shutdown();
+      schedule();
     }
     return;
   }
+  if (peer && !peer.disconnected && !peer.destroyed) return;
   shutdown();
   if (!window.Peer || !window.RTCPeerConnection) {
-    message = 'Try a browser that supports WebRTC.';
-    render();
-    return;
+    message='Try a browser that supports WebRTC.';
+    return render();
   }
   const defaults=window.peerjs.util.defaultConfig.iceServers;
   const config={iceServers:[...defaults,
     {...defaults[1],urls:defaults[1].urls.map(url=>url+'?transport=tcp')}]};
-  const p = peer = new Peer(host ? id : 'guest-'+randomId(),{secure:true,debug:0,config});
-  const failed = reason => {
-    if (peer !== p || channel?.open) return;
+  const p=peer=new Peer(host?id:'guest-'+randomId(),{secure:true,debug:0,config});
+  const failed=reason=>{
+    if (peer!==p) return;
+    if (channel?.open) return restoreSignaling(p);
     shutdown();
     drop(reason);
   };
-  watchdog = setTimeout(() => failed('Connection slow. Retrying…'),20000);
-  p.on('open', () => {
-    if (p !== peer) return;
+  watchdog=setTimeout(()=>failed('Network slow. Retrying…'),18000);
+  p.on('open',()=>{
+    if (p!==peer) return;
     clearTimeout(watchdog);
+    clearTimeout(signalRetry);
+    signalAttempts=0;
+    if (channel) return;
     if (!host) return start();
-    message = hadPartner ? 'Waiting for your partner to reconnect…' : 'Waiting for your partner…';
+    message=hadPartner?'Reconnecting · Your game is saved':'Room open · Waiting for a connection';
     render();
   });
-  p.on('connection', c => {
-    if (host && p === peer) bind(c);
+  p.on('connection',c=>{
+    if (host && p===peer) bind(c);
     else c.close();
   });
-  p.on('error', err => {
-    if (peer !== p || channel?.open) return;
-    if (err.type === 'peer-unavailable') return drop('Waiting for the creator…');
-    failed(err.type === 'unavailable-id' ? 'Room in use. Retrying…' : 'Connection lost. Retrying…');
+  p.on('error',err=>{
+    if (peer!==p) return;
+    if (err.type==='peer-unavailable') {
+      if (channel?.open) return;
+      return drop(hadPartner?'Reconnecting to your room…':'Looking for the room…');
+    }
+    if (err.type==='webrtc' && p.open) return;
+    failed(err.type==='unavailable-id'?'Room still open. Retrying…':'Network interrupted. Retrying…');
   });
-  p.on('disconnected', () => failed('Reconnecting…'));
-  p.on('close', () => failed('Reconnecting…'));
+  p.on('disconnected',()=>failed('Reconnecting…'));
+  p.on('close',()=>failed('Reconnecting…'));
 }
-function checkConnection() {
-  if (channel?.open) {
-    if (Date.now()-lastSeen > 30000) drop();
-    else send({type:'ping',rev:state.rev,sync:!ready || pending});
+function probe() {
+  if (checking || !channel?.open) return;
+  checking=true;
+  graceUntil=Date.now()+8000;
+  render();
+}
+function checkConnection(wake=false) {
+  if (!room || suspended || !navigator.onLine) return;
+  if (!channel?.open) {
+    if (wake && !channel) start();
+    return;
   }
+  const now=Date.now();
+  // A mobile browser can freeze all timers in the background. Send a fresh
+  // probe before deciding the other phone is unreachable.
+  if (wake || now-lastCheck>9000) graceUntil=now+8000;
+  lastCheck=now;
+  if (now-lastSeen>10000 && !checking) probe();
+  if (checking && now>graceUntil && !document.hidden) {
+    drop('Reconnecting · Your game is saved');
+    return;
+  }
+  if (outstanding && ready && now-lastAttempt>2200) resend();
+  if (channel?.open) send({type:'ping',rev:state.rev,sync:!ready});
 }
-setInterval(checkConnection,5000);
-window.addEventListener('pagehide', () => {
-  suspended = true;
+setInterval(()=>checkConnection(),3000);
+window.addEventListener('pagehide',()=>{
+  suspended=true;
   shutdown();
 });
-window.addEventListener('pageshow', event => {
+window.addEventListener('pageshow',event=>{
   if (!event.persisted || !room) return;
-  suspended = false;
-  ready = pending = false;
-  message = 'Reconnecting…';
+  suspended=false;
+  ready=checking=false;
+  message='Reconnecting…';
   render();
   start();
 });
-window.addEventListener('online', () => {
-  if (channel?.open) checkConnection();
-  else if (!channel && !peer?.open) start();
-});
-let hiddenAt=Date.now();
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) hiddenAt=Date.now();
-  if (document.hidden || !room || suspended) return;
-  if (ready) checkConnection();
-  else if (host && peer?.open && !channel && Date.now()-hiddenAt>15000) restart();
-  else if (!host && !channel) start();
-});
+function wake() {
+  if (!room || suspended || document.hidden) return;
+  if (peer?.disconnected && channel?.open) restoreSignaling(peer);
+  if (channel?.open && Date.now()-lastSeen>6000) probe();
+  render();
+  checkConnection(true);
+}
+window.addEventListener('offline',()=>{ if (room) render(); });
+window.addEventListener('online',wake);
+document.addEventListener('visibilitychange',wake);
 function restart() {
+  if (ready && channel?.open && !checking) return checkConnection(true);
   shutdown();
-  ready=pending=false;
+  ready=checking=false;
+  failures=0;
   message='Reconnecting…';
   $('toast').hidden=true;
   render();
   start();
 }
-$('reconnect').onclick = restart;
-$('trouble').onclick = () => dialog('Getting connected',
-  '<p>Compare the room codes on both screens. One should say Creator and the other Guest. If they differ, reopen the creator’s invite in Chrome or Safari.</p><p style="margin-top:12px">Keep both tabs open. Try switching between Wi-Fi and mobile data, then tap Reconnect.</p>',
-  'Reconnect', restart, 'Cancel');
-window.addEventListener('hashchange', () => location.reload());
+$('reconnect').onclick=restart;
+$('trouble').onclick=()=>dialog('Getting connected',
+  '<p>Both screens should show the same room code, one Creator and one Guest. Keep both game tabs open. The game retries automatically.</p><p style="margin-top:12px">If you’re still waiting, switch one phone from Wi-Fi to mobile data or vice versa. Then tap Reconnect.</p>',
+  'Reconnect',restart,'Cancel');
+window.addEventListener('hashchange',()=>location.reload());
 render();
 if (room) start();
+
 </script>
 <!--
 Copyright (c) 2015 Michelle Bu and Eric Zhang, http://peerjs.com
