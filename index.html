@@ -51,13 +51,14 @@ h2,h3{font:650 32px/1.14 var(--display);letter-spacing:-1.05px;text-wrap:balance
 .card:before,.card:after{content:'';position:absolute;width:11px;height:10px;background:currentColor;color:#f384a1;clip-path:path("M5.5 9.7C4 8.3 0 5.6 0 3A2.9 2.9 0 0 1 5.5 1.8A2.9 2.9 0 0 1 11 3C11 5.6 7 8.3 5.5 9.7")}
 .card:before{top:9px;left:9px}
 .card:after{bottom:9px;right:9px;transform:rotate(180deg)}
+.card.waiting{opacity:.64;box-shadow:0 2px 0 #f3aabd}
 .card.used{background:#f5ede7;color:#a68f8d;box-shadow:inset 0 1px 3px #9f72581a;border-color:#eadbd5;transform:translateY(2px)}
 .card.used:before,.card.used:after{display:none}
 
 .card.current{background:#df416e;color:white;border-color:#ce345f}
 .card.used:not(.current){text-decoration:line-through;text-decoration-thickness:1.5px}
 @media(hover:hover){
- .card:enabled:hover{transform:translateY(-4px) rotate(-2deg);background:#ffd5df;box-shadow:0 4px 0 #ed8fa9,0 8px 12px #d4857936}
+ .card:enabled:not(.waiting):hover{transform:translateY(-4px) rotate(-2deg);background:#ffd5df;box-shadow:0 4px 0 #ed8fa9,0 8px 12px #d4857936}
  .primary:hover{background:#cb2455;transform:translateY(-1px)}
  .outline:hover{background:#ffe6ea}
  .plain:hover{color:var(--rose)}
@@ -82,7 +83,12 @@ dialog .primary{margin:22px auto 4px;min-width:160px}
 dialog .plain{display:flex;margin:16px auto 0;font-size:14px}
 .close{position:absolute;top:12px;right:14px;width:36px;height:36px}
 input{width:100%;margin-top:15px;padding:10px;border-radius:10px;border:1px solid var(--line);font-size:16px}
-#toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);padding:12px 22px;border-radius:24px;background:var(--ink);color:white;max-width:90%;width:max-content;box-shadow:0 5px 20px #41102722;text-align:center}
+#modal.reveal{background:linear-gradient(#ffe2e8,#fffbf3 70%);padding:36px 24px 30px}
+.reveal h3{font:800 15px Nunito,sans-serif;letter-spacing:0;color:#aa2d53}
+.reveal h3:before{content:"♥";display:block;font-size:28px;line-height:1.1;margin-bottom:9px;color:var(--rose)}
+.reveal #details p{color:var(--ink);font:650 clamp(22px,5vw,28px)/1.2 var(--display);letter-spacing:-.6px;text-wrap:balance}
+.reveal small{display:block;margin-top:18px;font-size:15px;font-weight:800;color:#913451}
+#toast{pointer-events:none;z-index:5;position:fixed;bottom:24px;left:50%;transform:translateX(-50%);padding:12px 22px;border-radius:24px;background:var(--ink);color:white;max-width:90%;width:max-content;box-shadow:0 5px 20px #41102722;text-align:center}
 @media(min-width:761px) and (max-height:820px){
  header{height:76px}.hero{min-height:207px;padding-block:23px}.boardHead{margin:22px 0 14px}.grid{row-gap:13px}.card{height:clamp(56px,8.1vh,68px)}.actions{margin-top:15px}
 }
@@ -345,6 +351,7 @@ function toast(text) {
   toastTimer = setTimeout(() => $('toast').hidden = true, 2800);
 }
 function dialog(title, content, ok, accept, other='', alternate) {
+  modal.classList.remove('reveal');
   $('modalTitle').textContent = title;
   $('details').innerHTML = content;
   $('confirm').textContent = ok;
@@ -352,7 +359,22 @@ function dialog(title, content, ok, accept, other='', alternate) {
   $('secondary').hidden = !other;
   $('secondary').textContent = other;
   $('secondary').onclick = () => { modal.close(); alternate?.(); };
-  if (!modal.open) modal.showModal();
+  if (!modal.open) {
+    if (modal.showModal) modal.showModal();
+    else modal.setAttribute('open','');
+  }
+}
+if (!modal.close) modal.close = () => modal.removeAttribute('open');
+function reveal(n) {
+  const card = deck[n-1];
+  const done = state.picks.length === deck.length;
+  const next = done ? 'All 50 cards revealed!' : local ? 'Player '+(state.picks.length%2+1)+' picks next' :
+    myTurn() ? 'You pick next' : 'Your partner picks next';
+  dialog('Card '+n+' · '+card.category, '<p></p><small></small>', 'Back to cards');
+  modal.classList.add('reveal');
+  $('details').querySelector('p').textContent = card.text;
+  $('details').querySelector('small').textContent = next;
+  $('confirm').focus({preventScroll:true});
 }
 modal.querySelector('.close').onclick = () => modal.close();
 $('help').onclick = () => dialog('How to play',
@@ -400,7 +422,18 @@ $('reset').onclick = () => {
       else toast('The game changed. Please try again.');
     }, 'Cancel');
 };
+function myTurn() {
+  return (state.picks.length%2 === 0) === host;
+}
 function choose(n) {
+  if (state.picks.includes(n)) return;
+  if (room && !ready) {
+    if (hadPartner || state.picks.length) return toast('Reconnecting. Keep both game tabs open.');
+    return toast(host ? 'Waiting for your partner. Send them the invite link.' : 'Waiting for the creator. Ask them to keep the room open.');
+  }
+  if (pending) return toast('Sending your pick…');
+  if (room && !myTurn()) return toast('Your partner picks '+(state.picks.length ? 'next' : 'first')+'. Your turn follows.');
+
   if (!room && !local) {
     return dialog('Play together','<p>Invite your partner with a link, or take turns picking cards on this screen.</p>',
       'Create room', createRoom, 'Play on one device', () => {
@@ -412,7 +445,7 @@ function choose(n) {
 }
 function render() {
   const size = state.picks.length, last = state.picks[size-1], done = size === deck.length;
-  const mine = (size%2 === 0) === host;
+  const mine = myTurn();
   const home = !local && !room, waiting = room && !ready;
   const card = deck[last-1];
   $('hero').classList.toggle('play',!!card);
@@ -434,17 +467,21 @@ function render() {
   $('status').classList.toggle('live',ready);
   $('status').textContent = ready ? 'Both connected' : message;
   $('turn').textContent = done ? 'All done!' : home ? 'Pick a card' : local ?
-    'Player '+(size%2+1)+'’s turn' : waiting ? 'Waiting to play' : mine ? 'Your turn' : 'Their turn';
+    'Player '+(size%2+1)+'’s turn' : waiting ? 'Waiting to play' : pending ? 'Sending…' : mine ? 'Your turn' : 'Partner’s turn';
   $('count').textContent = (deck.length-size)+' left';
   cards.forEach((el,i) => {
     const used = state.picks.includes(i+1);
-    el.disabled = used || pending || !(home || local || (ready && mine));
+    el.disabled = used;
+    const locked = !used && room && (pending || !ready || !mine);
+    el.classList.toggle('waiting',!!locked);
+    el.setAttribute('aria-label','Card '+(i+1)+(used ? ', already played' : locked ? ', '+$('turn').textContent : ''));
     el.classList.toggle('used',used);
     el.classList.toggle('current',last === i+1);
   });
 }
 function showState(next) {
-  const changed = state.rev !== next.rev;
+  const changed = state.rev !== next.rev || state.picks.join() !== next.picks.join();
+  clearTimeout(moveTimer);
   state = next;
   if (host) {
     try { sessionStorage.setItem(room,JSON.stringify(state)); } catch {}
@@ -452,14 +489,14 @@ function showState(next) {
   pending = false;
   render();
   if (changed) {
+    $('toast').hidden = true;
     if (modal.open) modal.close();
-    if ($('hero').getBoundingClientRect().top < 0) window.scrollTo({top:0,behavior:'instant'});
-    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      $('headline').animate([{opacity:0,transform:'translateY(6px)'},{opacity:1,transform:'none'}],{duration:230});
-    }
+    window.scrollTo(0,0);
+    if (state.picks.length) reveal(state.picks[state.picks.length-1]);
   }
 }
 // Only the creator commits moves. A revision rejects stale picks and resets.
+let moveTimer;
 function request(type,n) {
   if (pending || !(local || ready)) return;
   const move = {type,n,rev:state.rev};
@@ -467,19 +504,24 @@ function request(type,n) {
   else {
     pending = true;
     render();
+    moveTimer = setTimeout(() => {
+      if (pending) drop('No reply. Reconnecting…');
+    },9000);
     send(move);
   }
 }
 function commit(move,player) {
   const {picks,rev} = state;
-  if (move.rev === rev) {
+  try {
+    if (move.rev !== rev) return;
     if (move.type === 'reset') showState({rev:rev+1,picks:[]});
     else if (move.type === 'pick' && (local || picks.length%2 === player) &&
              Number.isInteger(move.n) && move.n>0 && move.n<=deck.length && !picks.includes(move.n)) {
       showState({rev:rev+1,picks:[...picks,move.n]});
     }
+  } finally {
+    if (!local) snapshot();
   }
-  if (!local) snapshot();
 }
 
 // PeerJS handles signaling. No questions or game history are sent to a database.
@@ -497,6 +539,7 @@ function schedule(delay=2600) {
   if (!suspended) retry = setTimeout(start,delay);
 }
 function drop(reason) {
+  clearTimeout(moveTimer);
   const old = channel;
   channel = null;
   ready = pending = false;
@@ -531,12 +574,15 @@ function bind(c) {
   c.on('data',data => {
     if (c !== channel || !data) return;
     lastSeen = Date.now();
-    if (data.type === 'ping') return send({type:'pong'});
+    if (data.type === 'ping') {
+      if (host && (data.rev !== state.rev || data.sync)) snapshot();
+      return send({type:'pong'});
+    }
     if (data.type === 'pong') return;
     if (host) {
       if (data.type === 'pick' || data.type === 'reset') commit(data,1);
     } else if (data.type === 'state' && valid(data.state)) {
-      ready = true;
+      hadPartner = ready = true;
       showState(data.state);
     } else if (data.type === 'full') {
       drop('Room full. Retrying…');
@@ -603,7 +649,7 @@ function start() {
 function checkConnection() {
   if (channel?.open) {
     if (Date.now()-lastSeen > 30000) drop();
-    else send({type:'ping'});
+    else send({type:'ping',rev:state.rev,sync:!ready || pending});
   }
 }
 setInterval(checkConnection,5000);
